@@ -11,7 +11,7 @@ app.innerHTML = `
   <canvas class="tank" aria-label="Fish tank. Click the water to feed the fish."></canvas>
   <header class="title">
     <h1>Living Fishtank</h1>
-    <p>Click the water to feed the family</p>
+    <p>Click the water to feed them. Fish twice as big eat the small ones.</p>
   </header>
   <nav class="bar">
     <button class="btn draw" data-a="draw">Draw a fish</button>
@@ -64,9 +64,16 @@ const loadImage = (src: string) =>
 const updateCount = () => {
   const drawn = tank.fish.filter((f) => f.drawn).length;
   const fed = tank.eaten ? `, ${tank.eaten} pellets eaten` : '';
-  count.textContent = `${tank.fish.length} fish${drawn ? `, ${drawn} drawn by you` : ''}${fed}`;
+  const gone = tank.fishEaten ? `, ${tank.fishEaten} fish eaten` : '';
+  count.textContent = `${tank.fish.length} fish${drawn ? `, ${drawn} drawn by you` : ''}${fed}${gone}`;
 };
 tank.onEat = updateCount;
+// An eaten fish leaves the tank. Drawn fish stay saved and come back on reload.
+tank.onFishEaten = (f) => {
+  const id = savedIds.get(f);
+  if (id?.startsWith('roster:')) inTank.delete(id.slice(7));
+  if (tank.selected === f) card.hidden = true;
+};
 
 const inTank = new Set<string>();
 async function addRosterFish(fromTop: boolean, boss?: boolean): Promise<void> {
@@ -75,12 +82,12 @@ async function addRosterFish(fromTop: boolean, boss?: boolean): Promise<void> {
   const r = pickFrom[Math.floor(Math.random() * pickFrom.length)]!;
   inTank.add(r.id);
   const img = await loadImage(r.src);
-  const f = tank.add(img, img.naturalWidth, img.naturalHeight, r.name, false, fromTop);
+  const f = tank.add(img, img.naturalWidth, img.naturalHeight, r.name, false, fromTop, r.boss);
   savedIds.set(f, `roster:${r.id}`);
   updateCount();
 }
 
-function addDrawn(c: CanvasImageSource & { width: number; height: number }, name: string, fromTop: boolean, id: string): void {
+function addDrawn(c: HTMLImageElement | HTMLCanvasElement, name: string, fromTop: boolean, id: string): void {
   const f = tank.add(c, c.width, c.height, name, true, fromTop);
   savedIds.set(f, id);
   updateCount();
@@ -133,12 +140,9 @@ canvas.addEventListener('pointerleave', () => { tank.hover = null; });
 canvas.addEventListener('click', (e) => {
   const [x, y] = point(e);
   const f = tank.fishAt(x, y);
-  if (f) {
-    tank.selected = tank.selected === f ? null : f;
-  } else {
-    tank.selected = null;
-    tank.dropFood(x, y);
-  }
+  // Food always drops. A click on a fish also picks it.
+  tank.dropFood(x, y);
+  tank.selected = f && tank.selected !== f ? f : null;
   card.hidden = !tank.selected;
   if (tank.selected) card.querySelector('.card-name')!.textContent = tank.selected.name;
 });
