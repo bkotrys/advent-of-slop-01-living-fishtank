@@ -21,10 +21,6 @@ app.innerHTML = `
     <span class="count"></span>
   </nav>
   <div class="side"><ol class="feed" aria-live="polite"></ol></div>
-  <div class="card" hidden>
-    <strong class="card-name"></strong>
-    <button class="btn small" data-a="letgo">Let it go</button>
-  </div>
 `;
 
 const canvas = app.querySelector<HTMLCanvasElement>('canvas.tank')!;
@@ -32,7 +28,6 @@ const tank = new Tank(canvas);
 // ?debug exposes the tank for tests.
 if (new URLSearchParams(location.search).has('debug')) (window as unknown as { tank: Tank }).tank = tank;
 const count = app.querySelector<HTMLElement>('.count')!;
-const card = app.querySelector<HTMLElement>('.card')!;
 const themeName = app.querySelector<HTMLElement>('.theme-name')!;
 const MAX = 40;
 
@@ -76,11 +71,8 @@ const updateCount = () => {
 tank.onEat = updateCount;
 
 const liveFish = (id: string) => tank.fish.find((f) => !f.dying && savedIds.get(f) === id) ?? null;
-const showCard = (f: Fish | null) => {
-  tank.selected = f;
-  card.hidden = !f;
-  if (f) card.querySelector('.card-name')!.textContent = f.name;
-};
+// Picking a fish keeps its name tag on.
+const showCard = (f: Fish | null) => { tank.selected = f; };
 const side = app.querySelector<HTMLElement>('.side')!;
 const board = new Leaderboard(side, {
   thumb: (id) => id.startsWith('roster:')
@@ -88,6 +80,8 @@ const board = new Leaderboard(side, {
     : loadSaved().find((s) => s.id === id)?.data ?? null,
   isLive: (id) => liveFish(id) !== null,
   pick: (id) => showCard(liveFish(id)),
+  // The board and the skeletons on the sand reset together.
+  reset: () => tank.clearBones(),
 });
 
 // Kill feed: who ate whom, for a few seconds.
@@ -112,8 +106,6 @@ const announce = (by: Fish, prey: Fish) => {
 tank.onFishEaten = (prey, by) => {
   const id = savedIds.get(prey);
   if (id?.startsWith('roster:')) inTank.delete(id.slice(7));
-  // The tank drops a swallowed fish from the selection; hide its card too.
-  if (!tank.selected) card.hidden = true;
   const byId = savedIds.get(by);
   if (byId) board.record(byId, by.name);
   announce(by, prey);
@@ -148,10 +140,10 @@ const makeRoom = () => {
   if (old) forget(old);
 };
 
+// Takes a fish out of the tank to make room. Drawn fish stay saved.
 const forget = (f: Fish) => {
   const id = savedIds.get(f);
   if (id?.startsWith('roster:')) inTank.delete(id.slice(7));
-  else if (id) storeSaved(loadSaved().filter((s) => s.id !== id));
   tank.remove(f);
   updateCount();
 };
@@ -187,8 +179,4 @@ canvas.addEventListener('click', (e) => {
   // Food always drops. A click on a fish also picks it.
   tank.dropFood(x, y);
   showCard(f && tank.selected !== f ? f : null);
-});
-card.querySelector('[data-a=letgo]')!.addEventListener('click', () => {
-  if (tank.selected) forget(tank.selected);
-  card.hidden = true;
 });

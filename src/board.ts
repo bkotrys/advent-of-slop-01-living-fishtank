@@ -6,6 +6,7 @@ export interface BoardHooks {
   thumb: (id: string) => string | null;
   isLive: (id: string) => boolean;
   pick: (id: string) => void;
+  reset: () => void;
 }
 
 const key = 'fishtank.board';
@@ -50,6 +51,7 @@ export class Leaderboard {
     this.el.querySelector('.board-reset')!.addEventListener('click', () => {
       this.data = {};
       save(this.data);
+      this.hooks.reset();
       this.render();
     });
     this.list.addEventListener('click', (e) => {

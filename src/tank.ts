@@ -66,6 +66,8 @@ interface Food { x: number; y: number; z: number; vy: number; rest: number; gone
 interface Bubble { x: number; y: number; z: number; r: number; v: number; wob: number; }
 interface Pop { x: number; y: number; z: number; age: number; text: string; kind: 'nom' | 'chomp' | 'level' | 'streak'; }
 interface Ripple { x: number; y: number; age: number; }
+// A skeleton at rest on the sand, stored in screen-independent units.
+interface RestBones { fx: number; z: number; w: number; h: number; face: number; tilt: number; }
 interface Bones { mesh: THREE.Mesh; mat: THREE.ShaderMaterial; x: number; y: number; z: number; size: number; face: number; spin: number; age: number; landed: number; }
 interface Mote { x: number; y: number; z: number; s: number; ph: number; }
 
@@ -76,6 +78,7 @@ const NEAR_Z = 40;
 const FAR_Z = -460;
 const MAX_SIZE = 2.3; // biggest fish, in units of a normal fish height
 const PELLET = 0.18;
+const BONES_KEY = 'fishtank.bones';
 const SWALLOW = 0.35; // seconds a swallowed fish takes to vanish
 // Said over a fish that just got eaten.
 const KILL_LINES = [
@@ -125,7 +128,11 @@ const cardVertex = `
       float w = uv.y * uv.y;
       p.x += sin(time * 1.3 + phase + uv.y * 1.5) * amp * w;
     }
-    vec4 mv = modelViewMatrix * vec4(p, 1.0);
+    #ifdef USE_INSTANCING
+      vec4 mv = modelViewMatrix * instanceMatrix * vec4(p, 1.0);
+    #else
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+    #endif
     vDist = -mv.z;
     gl_Position = projectionMatrix * mv;
   }
@@ -366,6 +373,9 @@ export class Tank {
   private motes: Mote[] = [];
   private bones: Bones[] = [];
   private bonesTex = skeletonTexture();
+  private rest: RestBones[] = loadBones();
+  private restMat: THREE.ShaderMaterial | null = null;
+  private restMesh: THREE.InstancedMesh | null = null;
   private theme: Theme = themes[0]!;
   private w = 1;
   private h = 1;
@@ -423,6 +433,8 @@ export class Tank {
     this.composer.addPass(this.finish);
 
     addEventListener('resize', () => this.resize());
+    // Skeletons still sinking when the page closes land where they would have.
+    addEventListener('pagehide', () => { for (const b of [...this.bones]) this.settle(b, false); });
     addEventListener('pointermove', (e) => {
       this.look.set((e.clientX / innerWidth) * 2 - 1, (e.clientY / innerHeight) * 2 - 1);
     });
@@ -506,6 +518,7 @@ export class Tank {
       this.motes.push({ x: rand(-this.halfW(z), this.halfW(z)), y: rand(this.floor, this.h / 2), z, s: rand(2, 5), ph: rand(0, 6.28) });
     }
     this.buildCorals();
+    this.layoutRest();
     for (const f of this.fish) this.pickTarget(f);
   }
 
@@ -885,7 +898,7 @@ export class Tank {
     }
     for (const q of this.pops) q.age += dt;
     this.pops = this.pops.filter((q) => q.age < (q.kind === 'nom' ? 0.8 : q.kind === 'level' ? 1.3 : 1.8));
-    // Bones sink, roll onto their side, lie on the sand, then fade.
+    // Bones sink, settle on the sand, and stay there.
     for (const b of this.bones) {
       b.age += dt;
       // b.size is the height of the bones card; keep it above the sand.
@@ -895,13 +908,69 @@ export class Tank {
         b.x += Math.sin(b.age * 1.7) * 10 * dt;
       } else b.landed += dt;
     }
-    for (const b of this.bones.filter((b) => b.landed > 26)) this.dropBones(b);
+    for (const b of this.bones.filter((b) => b.landed > 0.6)) this.settle(b);
     for (const r of this.ripples) r.age += dt;
     this.ripples = this.ripples.filter((r) => r.age < 0.6);
   }
 
+  // All skeletons on the sand are one instanced mesh, so there can be many.
+  private layoutRest(): void {
+    const n = this.rest.length;
+    if (!this.restMat) {
+      this.restMat = new THREE.ShaderMaterial({
+        uniforms: {
+          map: { value: this.bonesTex }, time: { value: 0 }, phase: { value: 0 }, amp: { value: 0 },
+          freq: { value: 0 }, mode: { value: 0 }, flash: { value: 0 }, opacity: { value: 1 }, ...fogUniforms(),
+        },
+        vertexShader: cardVertex,
+        fragmentShader: cardFragment,
+        transparent: true,
+        side: THREE.DoubleSide,
+      });
+      this.applyFog(this.restMat);
+      this.fogged.push(this.restMat);
+    }
+    if (!this.restMesh || this.restMesh.instanceMatrix.count < n) {
+      if (this.restMesh) { this.scene.remove(this.restMesh); this.restMesh.dispose(); }
+      let cap = 256;
+      while (cap < n) cap *= 2;
+      this.restMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), this.restMat, cap);
+      this.restMesh.frustumCulled = false;
+      // Drawn after the sand and before fish and coral; it writes depth so far coral stays behind.
+      this.restMesh.renderOrder = -0.5;
+      this.scene.add(this.restMesh);
+    }
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+    const pos = new THREE.Vector3(), sc = new THREE.Vector3();
+    this.rest.forEach((r, i) => {
+      const h = r.h * this.unit;
+      pos.set(r.fx * this.halfW(r.z), this.floor + h * 0.42, r.z);
+      e.set(-0.5, r.face > 0 ? 0 : Math.PI, r.tilt);
+      sc.set(r.w * this.unit, h, 1);
+      this.restMesh!.setMatrixAt(i, m.compose(pos, q.setFromEuler(e), sc));
+    });
+    this.restMesh.count = n;
+    this.restMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  // Move a skeleton from its sinking card to the sand for good.
+  private settle(b: Bones, relayout = true): void {
+    const hw = this.halfW(b.z);
+    this.rest.push({ fx: b.x / hw, z: b.z, w: b.mesh.scale.x / this.unit, h: b.size / this.unit, face: b.face, tilt: b.spin * 0.08 });
+    this.dropBones(b);
+    saveBones(this.rest);
+    if (relayout) this.layoutRest();
+  }
+
+  // Only "Reset board" calls this.
+  clearBones(): void {
+    for (const b of [...this.bones]) this.dropBones(b);
+    this.rest = [];
+    saveBones(this.rest);
+    this.layoutRest();
+  }
+
   private addBones(prey: Fish): void {
-    if (this.bones.length >= 12) this.dropBones(this.bones[0]!);
     const mat = new THREE.ShaderMaterial({
       uniforms: {
         map: { value: this.bonesTex }, time: { value: 0 }, phase: { value: 0 }, amp: { value: 0 },
@@ -993,8 +1062,7 @@ export class Tank {
 
     for (const b of this.bones) {
       const appear = Math.min(1, b.age / SWALLOW);
-      const fade = b.landed > 24 ? 1 - (b.landed - 24) / 2 : 1;
-      b.mat.uniforms.opacity!.value = appear * Math.max(0, fade);
+      b.mat.uniforms.opacity!.value = appear;
       b.mesh.position.set(b.x, b.y, b.z);
       // Wobble while sinking, then settle a little tilted.
       const sinking = b.landed === 0;
@@ -1245,4 +1313,11 @@ function skeletonTexture(): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(c);
   tex.anisotropy = 4;
   return tex;
+}
+
+function loadBones(): RestBones[] {
+  try { return JSON.parse(localStorage.getItem(BONES_KEY) ?? '[]'); } catch { return []; }
+}
+function saveBones(list: RestBones[]): void {
+  try { localStorage.setItem(BONES_KEY, JSON.stringify(list)); } catch { /* storage full */ }
 }
