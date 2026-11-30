@@ -1,6 +1,9 @@
 // The tank, in three.js: a lit water box with depth, sand, coral, bubbles,
 // and fish that wiggle, turn in 3D, grow when they eat, and eat each other.
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 
 THREE.ColorManagement.enabled = false;
 
@@ -37,21 +40,34 @@ export interface Fish {
   speed: number;
   phase: number;
   face: number;
+  faceTimer: number;
   yaw: number;
   wait: number;
   born: number;
   full: number;
   chomp: number;
   fleeing: boolean;
+  goal: Food | null;
+  prey: Fish | null;
+  huntTime: number;
+  kills: number;
+  streak: number;
+  lastKill: number;
+  level: number;
+  dying: { t: number; by: Fish; x: number; y: number; z: number } | null;
   group: THREE.Group;
   mesh: THREE.Mesh;
   mat: THREE.ShaderMaterial;
   tex: THREE.Texture;
+  shadow: THREE.Mesh;
 }
 
-interface Food { x: number; y: number; z: number; vy: number; rest: number; }
+interface Food { x: number; y: number; z: number; vy: number; rest: number; gone: boolean; }
 interface Bubble { x: number; y: number; z: number; r: number; v: number; wob: number; }
-interface Pop { x: number; y: number; z: number; age: number; text: string; big: boolean; }
+interface Pop { x: number; y: number; z: number; age: number; text: string; kind: 'nom' | 'chomp' | 'level' | 'streak'; }
+interface Ripple { x: number; y: number; age: number; }
+interface Bones { mesh: THREE.Mesh; mat: THREE.ShaderMaterial; x: number; y: number; z: number; size: number; face: number; spin: number; age: number; landed: number; }
+interface Mote { x: number; y: number; z: number; s: number; ph: number; }
 
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 const FOV = 40;
@@ -60,6 +76,20 @@ const NEAR_Z = 40;
 const FAR_Z = -460;
 const MAX_SIZE = 2.3; // biggest fish, in units of a normal fish height
 const PELLET = 0.18;
+const SWALLOW = 0.35; // seconds a swallowed fish takes to vanish
+// Said over a fish that just got eaten.
+const KILL_LINES = [
+  'WHACKED!', 'BADA BING!', 'FUGGEDABOUTIT!', 'NOTHING PERSONAL', 'SLEEPS WITH THE FISHES',
+  'BUSINESS IS BUSINESS', 'MADE HIM AN OFFER', 'TOOK CARE OF IT', 'CAPISCE?', 'RUBBED OUT!',
+  'AN OFFER HE COULD NOT REFUSE', 'SWIMMING WITH CONCRETE',
+];
+const STREAK_LINES = ['', '', 'DOUBLE HIT!', 'TRIPLE HIT!', 'MASSACRE!', 'THE GODFATHER STRIKES!'];
+const pick = <T,>(a: readonly T[]): T => a[Math.floor(Math.random() * a.length)]!;
+
+const LEVELS = [
+  { at: 1.6, text: 'Made man!' },
+  { at: 2.2, text: 'Godfather!' },
+];
 
 const fogGLSL = `
   uniform vec3 fogColor;
@@ -119,15 +149,6 @@ const backVertex = `
   void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
 `;
 const causticGLSL = `
-  float caustic(vec2 p, float t) {
-    vec2 q = p;
-    float c = 0.0;
-    for (int i = 0; i < 3; i++) {
-      q += vec2(sin(q.y * 1.3 + t * 0.7), cos(q.x * 1.1 - t * 0.5));
-      c += 1.0 / (1.0 + 6.0 * abs(sin(q.x) + cos(q.y)));
-    }
-    return c / 3.0;
-  }
   float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 `;
 const backFragment = `
@@ -142,14 +163,13 @@ const backFragment = `
     vec3 c = mix(bottom, top, smoothstep(0.0, 1.0, vUv.y));
     float x = vUv.x * aspect;
     // Light rays from the surface.
+    // Soft, wide light from the surface, like the flat art.
     float rays = 0.0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
       float fi = float(i);
-      rays += pow(max(0.0, sin((x + vUv.y * 0.35) * (6.0 + fi * 3.0) + time * (0.15 + fi * 0.07) + fi * 2.0)), 10.0);
+      rays += pow(max(0.0, sin((x + vUv.y * 0.3) * (4.0 + fi * 2.0) + time * (0.08 + fi * 0.04) + fi * 2.0)), 3.0);
     }
-    c += vec3(1.0) * rays * vUv.y * (night > 0.5 ? 0.04 : 0.16);
-    // Shimmer near the surface.
-    c += caustic(vec2(x * 9.0, vUv.y * 5.0), time) * smoothstep(0.75, 1.0, vUv.y) * (night > 0.5 ? 0.05 : 0.18);
+    c += vec3(1.0) * rays * vUv.y * (night > 0.5 ? 0.015 : 0.05);
     if (night > 0.5) {
       vec2 cell = vec2(x, vUv.y) * 160.0;
       vec2 g = floor(cell);
@@ -183,9 +203,7 @@ const sandFragment = `
   ${causticGLSL}
   void main() {
     vec3 c = sand;
-    float k = caustic(vWorld.xz * 0.018, time * 0.8);
-    c += vec3(1.0) * pow(k, 2.0) * (night > 0.5 ? 0.12 : 0.45);
-    c *= 1.0 + sin(vWorld.x * 0.05 + sin(vWorld.z * 0.03) * 2.0) * 0.03;
+    c *= 1.0 + sin(vWorld.x * 0.05 + sin(vWorld.z * 0.03) * 2.0) * 0.025;
     gl_FragColor = vec4(applyFog(c), 1.0);
   }
 `;
@@ -275,37 +293,92 @@ class PointCloud {
   }
 }
 
+
+const snowFragment = `
+  varying float vAlpha;
+  ${fogGLSL}
+  void main() {
+    vec2 p = gl_PointCoord * 2.0 - 1.0;
+    float a = smoothstep(1.0, 0.2, length(p));
+    gl_FragColor = vec4(applyFog(vec3(1.0)), a * vAlpha);
+  }
+`;
+
+// Last pass: a slight underwater wobble and a dark rim.
+const finishShader = {
+  uniforms: { tDiffuse: { value: null }, time: { value: 0 }, vignette: { value: 0.35 }, hit: { value: 0 } },
+  vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform float time;
+    uniform float vignette;
+    uniform float hit;
+    varying vec2 vUv;
+    void main() {
+      vec2 uv = vUv;
+      uv += vec2(sin(uv.y * 22.0 + time * 1.4), cos(uv.x * 18.0 + time * 1.1)) * 0.0011;
+      vec3 c = texture2D(tDiffuse, uv).rgb;
+      float d = length((vUv - 0.5) * vec2(1.1, 1.0));
+      c *= 1.0 - vignette * smoothstep(0.45, 0.95, d);
+      c = mix(c, vec3(0.75, 0.02, 0.05), hit * 0.55 * smoothstep(0.35, 0.9, d));
+      gl_FragColor = vec4(c, 1.0);
+    }
+  `,
+};
+
+function shadowTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d')!;
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(0,0,0,1)');
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+}
+
 export class Tank {
   readonly canvas: HTMLCanvasElement;
   private overlay: HTMLCanvasElement;
   private o2d: CanvasRenderingContext2D;
   private renderer: THREE.WebGLRenderer;
+  private composer: EffectComposer;
+  private finish: ShaderPass;
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(FOV, 1, 10, 4000);
   private back: THREE.Mesh;
   private backMat: THREE.ShaderMaterial;
   private sand: THREE.Mesh;
   private sandMat: THREE.ShaderMaterial;
+  private shadowTex = shadowTexture();
   private corals: THREE.Mesh[] = [];
-  private bubbleCloud = new PointCloud(400, bubbleFragment);
+  private bubbleCloud = new PointCloud(500, bubbleFragment);
   private foodCloud = new PointCloud(400, foodFragment);
+  private snowCloud = new PointCloud(260, snowFragment);
   private fogged: THREE.ShaderMaterial[] = [];
   private fogColor = new THREE.Color();
   fish: Fish[] = [];
   private food: Food[] = [];
   private bubbles: Bubble[] = [];
   private pops: Pop[] = [];
+  private ripples: Ripple[] = [];
+  private motes: Mote[] = [];
+  private bones: Bones[] = [];
+  private bonesTex = skeletonTexture();
   private theme: Theme = themes[0]!;
   private w = 1;
   private h = 1;
   private dist = 1;
   private t = 0;
+  private shake = 0;
+  private hit = 0;
   private look = new THREE.Vector2();
   private lookNow = new THREE.Vector2();
   eaten = 0;
   fishEaten = 0;
   onEat: (() => void) | null = null;
-  onFishEaten: ((f: Fish) => void) | null = null;
+  onFishEaten: ((prey: Fish, by: Fish) => void) | null = null;
   hover: Fish | null = null;
   selected: Fish | null = null;
 
@@ -341,8 +414,13 @@ export class Tank {
     this.sand.renderOrder = -1;
     this.sandMat.uniforms.fogMax!.value = 0.92;
     this.scene.add(this.sand);
-    this.fogged.push(this.sandMat, this.bubbleCloud.mat, this.foodCloud.mat);
-    this.scene.add(this.bubbleCloud.points, this.foodCloud.points);
+    this.fogged.push(this.sandMat, this.bubbleCloud.mat, this.foodCloud.mat, this.snowCloud.mat);
+    this.scene.add(this.snowCloud.points, this.bubbleCloud.points, this.foodCloud.points);
+
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.finish = new ShaderPass(finishShader);
+    this.composer.addPass(this.finish);
 
     addEventListener('resize', () => this.resize());
     addEventListener('pointermove', (e) => {
@@ -372,6 +450,9 @@ export class Tank {
   private get unit(): number {
     return Math.max(60, Math.min(130, Math.min(this.w, this.h) * 0.15));
   }
+  private roof(f: Fish): number {
+    return this.top - f.size * 0.35;
+  }
 
   setTheme(theme: Theme): void {
     this.theme = theme;
@@ -382,6 +463,8 @@ export class Tank {
     this.sandMat.uniforms.sand!.value = new THREE.Color(theme.sand);
     this.sandMat.uniforms.night!.value = theme.night ? 1 : 0;
     this.fogColor.copy(bottom).lerp(top, 0.25);
+    this.finish.uniforms.vignette!.value = theme.night ? 0.45 : 0.18;
+    for (const f of this.fish) (f.shadow.material as THREE.MeshBasicMaterial).color.set(theme.night ? '#000' : '#3a2a10');
     this.buildCorals();
   }
 
@@ -398,6 +481,8 @@ export class Tank {
     const dpr = Math.min(2, devicePixelRatio || 1);
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(this.w, this.h, false);
+    this.composer.setPixelRatio(dpr);
+    this.composer.setSize(this.w, this.h);
     this.overlay.width = this.w * dpr;
     this.overlay.height = this.h * dpr;
     this.o2d.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -413,9 +498,13 @@ export class Tank {
     this.sand.scale.set(backH * this.camera.aspect * 1.2, this.dist - BACK + 200, 1);
     this.sand.position.set(0, this.floor, (BACK + this.dist) / 2);
     const scale = this.dist * dpr;
-    this.bubbleCloud.mat.uniforms.scale!.value = scale;
-    this.foodCloud.mat.uniforms.scale!.value = scale;
+    for (const c of [this.bubbleCloud, this.foodCloud, this.snowCloud]) c.mat.uniforms.scale!.value = scale;
     for (const m of this.fogged) this.applyFog(m);
+    this.motes = [];
+    for (let i = 0; i < 220; i++) {
+      const z = rand(BACK + 80, NEAR_Z + 150);
+      this.motes.push({ x: rand(-this.halfW(z), this.halfW(z)), y: rand(this.floor, this.h / 2), z, s: rand(2, 5), ph: rand(0, 6.28) });
+    }
     this.buildCorals();
     for (const f of this.fish) this.pickTarget(f);
   }
@@ -490,6 +579,13 @@ export class Tank {
     const group = new THREE.Group();
     group.add(mesh);
     this.scene.add(group);
+    const shadow = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({ map: this.shadowTex, color: this.theme.night ? '#000' : '#3a2a10', transparent: true, depthWrite: false }),
+    );
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.renderOrder = 0;
+    this.scene.add(shadow);
     const base = this.unit * rand(0.75, 1.15) * (boss ? 1.15 : 1);
     const f: Fish = {
       name, drawn,
@@ -498,11 +594,12 @@ export class Tank {
       z: rand(FAR_Z, NEAR_Z),
       vx: 0, vy: 0, vz: 0, tx: 0, ty: 0, tz: 0,
       base, size: base, mass: 1, aspect: w / h,
-      speed: rand(45, 85),
+      speed: rand(55, 90),
       phase: mat.uniforms.phase!.value as number,
-      face: Math.random() < 0.5 ? 1 : -1,
+      face: Math.random() < 0.5 ? 1 : -1, faceTimer: 0,
       yaw: 0, wait: 0, born: this.t, full: 0, chomp: 0, fleeing: false,
-      group, mesh, mat, tex,
+      goal: null, prey: null, huntTime: 0, kills: 0, streak: 0, lastKill: -99, level: 0, dying: null,
+      group, mesh, mat, tex, shadow,
     };
     f.yaw = f.face > 0 ? 0 : Math.PI;
     this.pickTarget(f);
@@ -515,10 +612,13 @@ export class Tank {
     this.fish = this.fish.filter((x) => x !== f);
     if (this.selected === f) this.selected = null;
     if (this.hover === f) this.hover = null;
-    this.scene.remove(f.group);
+    for (const g of this.fish) if (g.prey === f) g.prey = null;
+    this.scene.remove(f.group, f.shadow);
     f.mesh.geometry.dispose();
     f.mat.dispose();
     f.tex.dispose();
+    f.shadow.geometry.dispose();
+    (f.shadow.material as THREE.Material).dispose();
     this.fogged = this.fogged.filter((m) => m !== f.mat);
   }
 
@@ -531,8 +631,10 @@ export class Tank {
     if (!ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), -z), p)) return;
     p.y = Math.max(p.y, this.floor + 20);
     for (let i = 0; i < 6; i++) {
-      this.food.push({ x: p.x + rand(-18, 18), y: p.y + rand(-10, 10), z: p.z + rand(-25, 25), vy: rand(12, 22), rest: 6 });
+      this.food.push({ x: p.x + rand(-18, 18), y: p.y + rand(-10, 10), z: p.z + rand(-25, 25), vy: rand(12, 22), rest: 6, gone: false });
     }
+    this.ripples.push({ x: sx, y: sy, age: 0 });
+    this.burst(p.x, p.y, p.z, 4);
   }
 
   private toScreen(x: number, y: number, z: number): { x: number; y: number; k: number } {
@@ -542,7 +644,7 @@ export class Tank {
   }
 
   fishAt(sx: number, sy: number): Fish | null {
-    const order = [...this.fish].sort((a, b) => b.z - a.z);
+    const order = this.fish.filter((f) => !f.dying).sort((a, b) => b.z - a.z);
     for (const f of order) {
       const s = this.toScreen(f.x, f.y, f.z);
       const hh = f.size * s.k, ww = hh * f.aspect;
@@ -555,7 +657,7 @@ export class Tank {
     f.tz = rand(FAR_Z, NEAR_Z);
     const hw = Math.min(this.halfW(f.tz), this.halfW(0) * 1.1) - (f.size * f.aspect) / 2;
     f.tx = rand(-Math.max(10, hw), Math.max(10, hw));
-    f.ty = rand(this.floor + f.size * 0.6, Math.max(this.floor + f.size, this.top - f.size * 0.5));
+    f.ty = rand(this.floor + f.size * 0.6, Math.max(this.floor + f.size, this.roof(f)));
   }
 
   // A fish grows until it reaches the same top size as every other fish.
@@ -567,112 +669,189 @@ export class Tank {
     return f.x + f.face * f.size * f.aspect * 0.25;
   }
 
+  private canEat(a: Fish, b: Fish): boolean {
+    return a !== b && !a.dying && !b.dying && a.size >= b.size * 2;
+  }
+
   private step(dt: number): void {
     this.t += dt;
-    const fishes = this.fish;
-    for (const f of fishes) {
+    this.shake = Math.max(0, this.shake - dt * 3);
+    this.hit = Math.max(0, this.hit - dt * 1.8);
+    const live = this.fish.filter((f) => !f.dying);
+
+    // Swallowed fish get pulled into the mouth, then vanish.
+    for (const f of this.fish) {
+      if (!f.dying) continue;
+      f.dying.t += dt;
+      const by = f.dying.by;
+      const k = Math.min(1, f.dying.t / SWALLOW);
+      const e = k * k;
+      f.x = f.dying.x + (this.headX(by) - f.dying.x) * e;
+      f.y = f.dying.y + (by.y - f.dying.y) * e;
+      f.z = f.dying.z + (by.z - f.dying.z) * e;
+    }
+    for (const f of [...this.fish]) if (f.dying && f.dying.t >= SWALLOW) this.remove(f);
+
+    for (const f of live) {
       f.chomp = Math.max(0, f.chomp - dt);
       if (f.full > 0) f.full -= dt;
       // Grow toward the size that the mass gives.
       f.size += (f.base * Math.sqrt(f.mass) - f.size) * Math.min(1, dt * 3);
     }
 
-    const eatenFish = new Set<Fish>();
-    for (const f of fishes) {
-      if (eatenFish.has(f)) continue;
+    for (const f of live) {
+      if (f.dying) continue;
       // A threat is any hungry fish twice my size, close by.
       let threat: Fish | null = null;
       let threatD = 320;
-      for (const g of fishes) {
-        if (g === f || eatenFish.has(g) || g.full > 0 || g.size < f.size * 2) continue;
+      for (const g of live) {
+        if (g.full > 0 || !this.canEat(g, f)) continue;
         const d = Math.hypot(g.x - f.x, g.y - f.y, (g.z - f.z) * 0.6);
         if (d < threatD) { threatD = d; threat = g; }
       }
-      // Food: the nearest pellet, or the nearest fish half my size or smaller.
-      let tx = f.tx, ty = f.ty, tz = f.tz, speed = f.speed, chasing = false;
-      let prey: Fish | null = null;
+
+      // Pick food and stick with it, so the fish does not dither between pellets.
+      let chasing = false, gx = 0, gy = 0, gz = 0;
       if (f.full <= 0) {
-        let best = Infinity, gx = 0, gy = 0, gz = 0, lead = 0;
-        for (const p of this.food) {
-          const d = Math.hypot(p.x - f.x, p.y - f.y, p.z - f.z);
-          if (d < best) { best = d; gx = p.x; gy = p.y; gz = p.z; lead = p.rest < 6 ? 0 : p.vy * 0.3; }
+        if (f.goal?.gone) f.goal = null;
+        if (f.prey && (!this.canEat(f, f.prey) || f.huntTime > 7)) {
+          // Gave up: rest a while.
+          if (f.huntTime > 7) f.full = 2.5;
+          f.prey = null;
+          f.huntTime = 0;
         }
-        for (const g of fishes) {
-          if (g === f || eatenFish.has(g) || f.size < g.size * 2) continue;
-          const d = Math.hypot(g.x - f.x, g.y - f.y, g.z - f.z) * 0.9;
-          if (d < best && d < 520) { best = d; gx = g.x; gy = g.y; gz = g.z; lead = 0; prey = g; }
+        const dOf = (x: number, y: number, z: number) => Math.hypot(x - f.x, y - f.y, z - f.z);
+        let cur = f.goal ? dOf(f.goal.x, f.goal.y, f.goal.z) : f.prey ? dOf(f.prey.x, f.prey.y, f.prey.z) * 0.9 : Infinity;
+        if (f.full <= 0) for (const p of this.food) {
+          const d = dOf(p.x, p.y, p.z);
+          if (d < cur * 0.6) { cur = d; f.goal = p; f.prey = null; f.huntTime = 0; }
         }
-        if (best < Infinity) {
-          chasing = true;
-          tx = gx - f.face * f.size * f.aspect * 0.25;
-          ty = Math.max(gy - lead, this.floor + 8);
-          tz = gz;
-          // Bigger fish are faster, so they win more food and pull ahead.
-          speed = Math.max(f.speed * 2.4, 150) * (prey ? 1.15 : 1) * (f.size / this.unit) ** 0.5;
-          if (Math.abs(gx - f.x) > f.size * 0.15) f.face = Math.sign(gx - f.x);
+        if (f.full <= 0) {
+          for (const g of live) {
+            if (!this.canEat(f, g)) continue;
+            const d = dOf(g.x, g.y, g.z) * 0.9;
+            if (d < 520 && d < cur * 0.6) { cur = d; f.prey = g; f.goal = null; f.huntTime = 0; }
+          }
         }
+        if (f.goal) { chasing = true; gx = f.goal.x; gy = f.goal.y - (f.goal.rest < 6 ? 0 : f.goal.vy * 0.3); gz = f.goal.z; }
+        else if (f.prey) { chasing = true; gx = f.prey.x; gy = f.prey.y; gz = f.prey.z; f.huntTime += dt; }
+      } else {
+        f.goal = null;
+        f.prey = null;
+      }
+
+      let tx = f.tx, ty = f.ty, tz = f.tz, speed = f.speed;
+      if (chasing) {
+        tx = gx - f.face * f.size * f.aspect * 0.25;
+        ty = Math.max(gy, this.floor + 8);
+        tz = gz;
+        // Bigger fish are faster, so they win more food and pull ahead.
+        speed = Math.max(f.speed * 2.4, 150) * (f.prey ? 1.15 : 1) * (f.size / this.unit) ** 0.5;
       }
       f.fleeing = false;
       if (threat && !chasing) {
         f.fleeing = true;
+        // Run away, but keep the target inside the box so the fish slides along walls.
         const ax = f.x - threat.x, ay = f.y - threat.y, az = f.z - threat.z;
         const l = Math.hypot(ax, ay, az) || 1;
-        tx = f.x + (ax / l) * 200; ty = f.y + (ay / l) * 200; tz = f.z + (az / l) * 200;
+        const hw = this.halfW(0) - f.size * f.aspect * 0.5;
+        tx = Math.max(-hw, Math.min(hw, f.x + (ax / l) * 220));
+        ty = Math.max(this.floor + f.size * 0.6, Math.min(this.roof(f), f.y + (ay / l) * 220));
+        tz = Math.max(FAR_Z, Math.min(NEAR_Z, f.z + (az / l) * 220));
+        if (Math.hypot(tx - f.x, ty - f.y) < 60) ty = f.y > 0 ? this.floor + f.size : this.roof(f);
         speed = Math.max(f.speed * 2.2, 140);
       }
 
       const dx = tx - f.x, dy = ty - f.y, dz = tz - f.z;
       const dist = Math.hypot(dx, dy, dz);
-      if (!chasing && !f.fleeing && dist < 25) {
-        f.wait -= dt;
-        if (f.wait <= 0) { this.pickTarget(f); f.wait = rand(0.2, 2.5); }
+      if (!chasing && !f.fleeing) {
+        if (dist < 25 || f.ty > this.roof(f)) {
+          f.wait -= dt;
+          if (f.wait <= 0 || f.ty > this.roof(f)) { this.pickTarget(f); f.wait = rand(0.1, 1.2); }
+        }
       }
       const urgent = chasing || f.fleeing;
-      const v = dist > 1 ? speed * Math.min(1, dist / (chasing ? 25 : 60)) : 0;
+      const v = speed * (chasing ? Math.max(0.35, Math.min(1, dist / 40)) : Math.min(1, dist / 60));
       const steer = Math.min(1, dt * (urgent ? 4 : 1.6));
       f.vx += ((dx / (dist || 1)) * v - f.vx) * steer;
       f.vy += ((dy / (dist || 1)) * v * (urgent ? 1 : 0.6) - f.vy) * steer;
       f.vz += ((dz / (dist || 1)) * v * 0.7 - f.vz) * steer;
+
+      // Keep a little room from other fish, except the one being eaten.
+      for (const g of live) {
+        if (g === f || g === f.prey || f === g.prey) continue;
+        const sx = f.x - g.x, sy = f.y - g.y, sz = (f.z - g.z) * 0.7;
+        const d = Math.hypot(sx, sy, sz);
+        const room = (f.size + g.size) * 0.32;
+        if (d < room && d > 0.01) {
+          const push = ((room - d) / room) * 260 * dt;
+          f.vx += (sx / d) * push;
+          f.vy += (sy / d) * push * 0.7;
+          f.vz += (sz / d) * push;
+        }
+      }
+
       f.x += f.vx * dt; f.y += f.vy * dt; f.z += f.vz * dt;
       // Stay in the box.
       const hw = this.halfW(Math.min(f.z, 0)) - f.size * f.aspect * 0.3;
       f.x = Math.max(-hw, Math.min(hw, f.x));
-      const roof = this.t - f.born < 2.5 ? this.h / 2 + f.size : this.top - f.size * 0.35;
+      const roof = this.t - f.born < 2.5 ? this.h / 2 + f.size : this.roof(f);
       f.y = Math.max(this.floor + f.size * 0.3, Math.min(roof, f.y));
       f.z = Math.max(FAR_Z - 40, Math.min(NEAR_Z + 20, f.z));
-      if (!chasing && Math.abs(f.vx) > 8) f.face = Math.sign(f.vx);
+
+      // Turn only when the new direction holds for a moment.
+      let want = f.face;
+      if (chasing && Math.abs(gx - f.x) > f.size * f.aspect * 0.35) want = Math.sign(gx - f.x);
+      else if (!chasing && Math.abs(f.vx) > 25) want = Math.sign(f.vx);
+      if (want !== f.face) {
+        f.faceTimer += dt;
+        if (f.faceTimer > (chasing ? 0.12 : 0.3)) { f.face = want; f.faceTimer = 0; }
+      } else f.faceTimer = 0;
 
       if (f.full > 0) continue;
       const hx = this.headX(f);
       // Bite a pellet near the head.
       const bite = this.food.find((p) => Math.hypot(p.x - hx, p.y - f.y, (p.z - f.z) * 0.5) < f.size * 0.42);
       if (bite) {
+        bite.gone = true;
         this.food = this.food.filter((p) => p !== bite);
         f.mass = Math.min(this.maxMass(f), f.mass + PELLET);
         f.full = rand(0.3, 0.9);
         f.chomp = 0.3;
+        f.goal = null;
         this.eaten++;
-        this.pops.push({ x: bite.x, y: bite.y + f.size * 0.25, z: bite.z, age: 0, text: 'nom', big: false });
+        this.pops.push({ x: bite.x, y: bite.y + f.size * 0.25, z: bite.z, age: 0, text: 'nom', kind: 'nom' });
         this.burst(hx + f.face * f.size * 0.2, f.y, f.z, 3);
+        this.levelUp(f);
         this.onEat?.();
         continue;
       }
       // Swallow a fish half my size or smaller.
+      const prey = f.prey;
       if (prey && Math.hypot(prey.x - hx, prey.y - f.y, (prey.z - f.z) * 0.5) < f.size * 0.45) {
-        eatenFish.add(prey);
+        prey.dying = { t: 0, by: f, x: prey.x, y: prey.y, z: prey.z };
+        this.addBones(prey);
+        if (this.selected === prey) this.selected = null;
         f.mass = Math.min(this.maxMass(f), f.mass + prey.mass * 0.6);
         f.full = rand(2.5, 4);
         f.chomp = 0.45;
+        f.prey = null;
+        f.huntTime = 0;
+        f.kills++;
+        f.streak = this.t - f.lastKill < 10 ? f.streak + 1 : 1;
+        f.lastKill = this.t;
         this.fishEaten++;
-        this.pops.push({ x: prey.x, y: prey.y + f.size * 0.3, z: prey.z, age: 0, text: 'CHOMP!', big: true });
-        this.burst(prey.x, prey.y, prey.z, 18);
+        this.shake = 1;
+        this.hit = 1;
+        this.pops.push({ x: prey.x, y: prey.y + f.size * 0.3, z: prey.z, age: 0, text: pick(KILL_LINES), kind: 'chomp' });
+        const streak = STREAK_LINES[Math.min(f.streak, STREAK_LINES.length - 1)];
+        if (streak) this.pops.push({ x: f.x, y: f.y + f.size * 0.85, z: f.z, age: -0.25, text: streak, kind: 'streak' });
+        this.burst(prey.x, prey.y, prey.z, 22);
+        this.levelUp(f);
+        this.onFishEaten?.(prey, f);
+        this.onEat?.();
       }
     }
-    for (const g of eatenFish) {
-      this.onFishEaten?.(g);
-      this.remove(g);
-    }
-    if (eatenFish.size) this.onEat?.();
 
     // Food sinks, then lies on the sand for a while.
     for (const p of this.food) {
@@ -681,7 +860,8 @@ export class Tank {
         p.x += Math.sin(this.t * 2 + p.vy) * 6 * dt;
       } else p.rest -= dt;
     }
-    this.food = this.food.filter((p) => p.rest > 0);
+    for (const p of this.food) if (p.rest <= 0) p.gone = true;
+    this.food = this.food.filter((p) => !p.gone);
 
     // Bubbles from two bubblers at the back, and fish breathing.
     if (Math.random() < dt * 7) {
@@ -689,8 +869,8 @@ export class Tank {
       const z = -300;
       this.bubbles.push({ x: side * this.halfW(z) * 0.7 + rand(-8, 8), y: this.floor, z: z + rand(-10, 10), r: rand(5, 14), v: rand(60, 120), wob: rand(0, 6) });
     }
-    if (fishes.length && Math.random() < dt * 1.5) {
-      const f = fishes[Math.floor(Math.random() * fishes.length)]!;
+    if (live.length && Math.random() < dt * 1.5) {
+      const f = live[Math.floor(Math.random() * live.length)]!;
       this.burst(this.headX(f) + f.face * f.size * 0.25, f.y + f.size * 0.1, f.z, 1);
     }
     for (const b of this.bubbles) {
@@ -698,34 +878,99 @@ export class Tank {
       b.x += Math.sin(this.t * 3 + b.wob) * 14 * dt;
     }
     this.bubbles = this.bubbles.filter((b) => b.y < this.h / 2 + 40);
+    for (const m of this.motes) {
+      m.y -= 4 * dt;
+      m.x += Math.sin(this.t * 0.4 + m.ph) * 5 * dt;
+      if (m.y < this.floor) m.y = this.h / 2;
+    }
     for (const q of this.pops) q.age += dt;
-    this.pops = this.pops.filter((q) => q.age < (q.big ? 1.1 : 0.8));
+    this.pops = this.pops.filter((q) => q.age < (q.kind === 'nom' ? 0.8 : q.kind === 'level' ? 1.3 : 1.8));
+    // Bones sink, roll onto their side, lie on the sand, then fade.
+    for (const b of this.bones) {
+      b.age += dt;
+      // b.size is the height of the bones card; keep it above the sand.
+      const bottom = this.floor + b.size * 0.42;
+      if (b.y > bottom) {
+        b.y = Math.max(bottom, b.y - (18 + b.age * 6) * dt);
+        b.x += Math.sin(b.age * 1.7) * 10 * dt;
+      } else b.landed += dt;
+    }
+    for (const b of this.bones.filter((b) => b.landed > 26)) this.dropBones(b);
+    for (const r of this.ripples) r.age += dt;
+    this.ripples = this.ripples.filter((r) => r.age < 0.6);
+  }
+
+  private addBones(prey: Fish): void {
+    if (this.bones.length >= 12) this.dropBones(this.bones[0]!);
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        map: { value: this.bonesTex }, time: { value: 0 }, phase: { value: 0 }, amp: { value: 0 },
+        freq: { value: 0 }, mode: { value: 0 }, flash: { value: 0 }, opacity: { value: 0 }, ...fogUniforms(),
+      },
+      vertexShader: cardVertex,
+      fragmentShader: cardFragment,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.applyFog(mat);
+    this.fogged.push(mat);
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+    const size = prey.size;
+    const img = this.bonesTex.image as HTMLCanvasElement;
+    const w = Math.max(size * prey.aspect, size * 1.3) * 0.95;
+    mesh.scale.set(w, (w * img.height) / img.width, 1);
+    this.scene.add(mesh);
+    this.bones.push({ mesh, mat, x: prey.x, y: prey.y, z: prey.z, size: mesh.scale.y, face: prey.face, spin: rand(-1, 1), age: 0, landed: 0 });
+  }
+
+  private dropBones(b: Bones): void {
+    this.scene.remove(b.mesh);
+    b.mesh.geometry.dispose();
+    b.mat.dispose();
+    this.fogged = this.fogged.filter((m) => m !== b.mat);
+    this.bones = this.bones.filter((x) => x !== b);
+  }
+
+  // Callouts when a fish reaches a new size.
+  private levelUp(f: Fish): void {
+    const ratio = (f.base * Math.sqrt(f.mass)) / this.unit;
+    const next = LEVELS[f.level];
+    if (next && ratio >= next.at) {
+      f.level++;
+      this.pops.push({ x: f.x, y: f.y + f.size * 0.7, z: f.z, age: 0, text: next.text, kind: 'level' });
+      this.burst(f.x, f.y, f.z, 14);
+    }
   }
 
   private burst(x: number, y: number, z: number, n: number): void {
     for (let i = 0; i < n; i++) {
-      this.bubbles.push({ x: x + rand(-10, 10), y: y + rand(-10, 10), z: z + rand(-10, 10), r: rand(4, n > 5 ? 12 : 8), v: rand(50, 110), wob: rand(0, 6) });
+      this.bubbles.push({ x: x + rand(-12, 12), y: y + rand(-12, 12), z: z + rand(-12, 12), r: rand(4, n > 5 ? 12 : 8), v: rand(50, 120), wob: rand(0, 6) });
     }
   }
 
   private render(dt: number): void {
     const t = this.t;
-    // Camera: slow drift plus a little parallax from the pointer.
+    // Camera: slow drift, a little parallax from the pointer, and a shake on a catch.
     this.lookNow.lerp(this.look, Math.min(1, dt * 2.5));
-    this.camera.position.x = Math.sin(t * 0.13) * 18 + this.lookNow.x * 45;
-    this.camera.position.y = Math.sin(t * 0.17) * 8 - this.lookNow.y * 22;
+    const sh = this.shake * this.shake * 7;
+    this.camera.position.x = Math.sin(t * 0.13) * 18 + this.lookNow.x * 45 + Math.sin(t * 61) * sh;
+    this.camera.position.y = Math.sin(t * 0.17) * 8 - this.lookNow.y * 22 + Math.cos(t * 53) * sh;
     this.camera.lookAt(0, 0, -250);
 
     this.backMat.uniforms.time!.value = t;
     this.sandMat.uniforms.time!.value = t;
+    this.finish.uniforms.time!.value = t;
+    this.finish.uniforms.hit!.value = this.hit;
     for (const c of this.corals) (c.material as THREE.ShaderMaterial).uniforms.time!.value = t;
 
     for (const f of this.fish) {
       const age = t - f.born;
       const pop = age < 0.5 ? 0.6 + 0.4 * easeOutBack(age / 0.5) : 1;
       const chomp = f.chomp > 0 ? 1 + 0.14 * Math.sin((f.chomp / 0.3) * Math.PI) : 1;
+      const gulp = f.dying ? 1 - (f.dying.t / SWALLOW) ** 1.5 : 1;
       const speedNorm = Math.min(1.8, Math.hypot(f.vx, f.vy, f.vz) / 60);
-      const hgt = f.size * pop * chomp;
+      const hgt = f.size * pop * chomp * gulp;
       f.mesh.scale.set(hgt * f.aspect, hgt, hgt);
       // Turn around in 3D: rotate on the y axis.
       const goal = f.face > 0 ? 0 : Math.PI;
@@ -733,47 +978,93 @@ export class Tank {
       f.mesh.rotation.y = f.yaw;
       const tilt = Math.max(-0.4, Math.min(0.4, f.vy / 170)) * f.face;
       f.group.rotation.z += (tilt - f.group.rotation.z) * Math.min(1, dt * 6);
-      f.group.position.set(f.x, f.y + Math.sin(t * 1.6 + f.phase) * 4, f.z);
+      if (f.dying) f.group.rotation.z += dt * 12;
+      f.group.position.set(f.x, f.y + (f.dying ? 0 : Math.sin(t * 1.6 + f.phase) * 4), f.z);
       f.mat.uniforms.time!.value = t;
       f.mat.uniforms.freq!.value = 6 + speedNorm * 7;
       f.mat.uniforms.amp!.value = 0.025 + speedNorm * 0.035;
-      f.mat.uniforms.flash!.value = f.chomp > 0 ? 0.25 * (f.chomp / 0.45) : 0;
+      f.mat.uniforms.flash!.value = f.chomp > 0 ? 0.25 * (f.chomp / 0.45) : f.dying ? 0.5 : 0;
+      // Soft shadow on the sand, fainter when the fish is high.
+      const lift = Math.min(1, Math.max(0, (f.y - this.floor) / (this.h * 0.8)));
+      f.shadow.position.set(f.x, this.floor + 1, f.z);
+      f.shadow.scale.set(hgt * f.aspect * (0.9 + lift * 0.4), hgt * 0.45 * (0.9 + lift * 0.4), 1);
+      (f.shadow.material as THREE.MeshBasicMaterial).opacity = (this.theme.night ? 0.3 : 0.22) * (1 - lift * 0.75) * gulp;
     }
 
+    for (const b of this.bones) {
+      const appear = Math.min(1, b.age / SWALLOW);
+      const fade = b.landed > 24 ? 1 - (b.landed - 24) / 2 : 1;
+      b.mat.uniforms.opacity!.value = appear * Math.max(0, fade);
+      b.mesh.position.set(b.x, b.y, b.z);
+      // Wobble while sinking, then settle a little tilted.
+      const sinking = b.landed === 0;
+      b.mesh.rotation.z = sinking ? Math.sin(b.age * 2 + b.spin) * 0.25 : b.spin * 0.08;
+      b.mesh.rotation.y = b.face > 0 ? 0 : Math.PI;
+      b.mesh.rotation.x = sinking ? 0 : -0.5;
+    }
+    this.snowCloud.set(this.motes.map((m) => ({ x: m.x, y: m.y, z: m.z, s: m.s, a: 0.35 + 0.25 * Math.sin(t + m.ph) })));
     this.bubbleCloud.set(this.bubbles.map((b) => ({ x: b.x, y: b.y, z: b.z, s: b.r * 2, a: 0.9 })));
     this.foodCloud.set(this.food.map((p) => ({ x: p.x, y: p.y, z: p.z, s: 11, a: Math.min(1, p.rest) })));
-    this.renderer.render(this.scene, this.camera);
+    this.composer.render(dt);
     this.drawOverlay();
   }
 
   private drawOverlay(): void {
     const g = this.o2d;
     g.clearRect(0, 0, this.w, this.h);
+    // Ripples where food lands.
+    for (const r of this.ripples) {
+      const k = r.age / 0.6;
+      g.globalAlpha = (1 - k) * 0.8;
+      g.strokeStyle = '#fff';
+      g.lineWidth = 3 * (1 - k) + 1;
+      g.beginPath();
+      g.ellipse(r.x, r.y, 10 + k * 40, (10 + k * 40) * 0.55, 0, 0, Math.PI * 2);
+      g.stroke();
+    }
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.strokeStyle = '#111';
     g.lineJoin = 'round';
     for (const q of this.pops) {
-      const life = q.big ? 1.1 : 0.8;
+      if (q.age < 0) continue;
+      const life = q.kind === 'nom' ? 0.8 : q.kind === 'level' ? 1.3 : 1.8;
       const s = this.toScreen(q.x, q.y, q.z);
-      const grow = q.big ? 0.7 + 0.5 * easeOutBack(Math.min(1, q.age / 0.3)) : 1;
-      g.globalAlpha = 1 - q.age / life;
-      g.font = `${Math.round((q.big ? 34 : 24) * grow * Math.max(0.6, s.k))}px "Lilita One", system-ui, sans-serif`;
-      g.lineWidth = q.big ? 6 : 4;
-      g.fillStyle = q.big ? '#ff4b4b' : '#ffe066';
-      g.strokeText(q.text, s.x, s.y - q.age * 34);
-      g.fillText(q.text, s.x, s.y - q.age * 34);
+      const big = q.kind === 'chomp' || q.kind === 'streak';
+      // Big lines slam in, hold, then rise and fade.
+      const grow = q.kind === 'nom' ? 1 : big ? 1.6 - 0.6 * easeOutBack(Math.min(1, q.age / 0.22)) : 0.7 + 0.5 * easeOutBack(Math.min(1, q.age / 0.3));
+      const size = q.kind === 'nom' ? 24 : q.kind === 'chomp' ? 38 : q.kind === 'streak' ? 30 : 32;
+      g.globalAlpha = Math.min(1, (1 - q.age / life) * (big ? 3 : 1.6));
+      g.font = `${Math.round(size * grow * (big ? Math.min(1.4, this.w / 700) : Math.max(0.7, s.k)))}px "Lilita One", system-ui, sans-serif`;
+      // Big kill lines are a banner in the upper third, clear of the panels.
+      const y = big ? this.h * 0.3 + (q.kind === 'streak' ? 52 : 0) - Math.max(0, q.age - 0.9) * 40 : s.y - q.age * 34;
+      const x = big ? this.w / 2 : s.x;
+      g.save();
+      g.translate(x, y);
+      g.rotate(big ? -0.07 + Math.sin(q.age * 40) * 0.05 * Math.max(0, 1 - q.age * 3) : 0);
+      if (big) {
+        g.lineWidth = 12;
+        g.strokeStyle = q.kind === 'streak' ? '#111' : '#5a0008';
+        g.strokeText(q.text, 0, 0);
+      }
+      g.lineWidth = q.kind === 'nom' ? 4 : 6;
+      g.strokeStyle = '#111';
+      g.strokeText(q.text, 0, 0);
+      g.fillStyle = q.kind === 'nom' ? '#ffe066' : q.kind === 'chomp' ? '#ff3b3b' : q.kind === 'streak' ? '#ffd13b' : '#ffd13b';
+      g.fillText(q.text, 0, 0);
+      g.restore();
     }
     g.globalAlpha = 1;
     const tag = this.selected ?? this.hover;
-    if (tag) this.drawTag(tag);
+    if (tag && !tag.dying) this.drawTag(tag);
   }
 
   private drawTag(f: Fish): void {
     const g = this.o2d;
     const s = this.toScreen(f.x, f.y, f.z);
-    const grown = f.size / f.base > 1.05 ? `  ${(f.size / f.base).toFixed(1)}x` : '';
-    const label = f.name + grown;
+    const ratio = f.size / f.base;
+    const extra = (ratio > 1.05 ? `  ${ratio.toFixed(1)}x` : '') + (f.kills ? `  ${f.kills} eaten` : '');
+    const label = f.name + extra;
     g.font = '20px "Lilita One", system-ui, sans-serif';
     const tw = g.measureText(label).width + 26;
     const x = Math.max(tw / 2 + 6, Math.min(this.w - tw / 2 - 6, s.x));
@@ -783,6 +1074,7 @@ export class Tank {
     g.roundRect(x - tw / 2 + 3, y - 14, tw, 34, 12);
     g.fill();
     g.fillStyle = f.drawn ? '#ffe066' : '#fff';
+    g.strokeStyle = '#111';
     g.lineWidth = 3;
     g.beginPath();
     g.roundRect(x - tw / 2, y - 17, tw, 34, 12);
@@ -872,4 +1164,85 @@ function drawCoral(g: CanvasRenderingContext2D, x: number, y: number, h: number,
     }
   }
   g.restore();
+}
+
+// A cartoon fish skeleton, facing right, in the flat style of the fish art.
+function skeletonTexture(): THREE.CanvasTexture {
+  const W = 512, H = 256;
+  const c = document.createElement('canvas');
+  c.width = W;
+  c.height = H;
+  const g = c.getContext('2d')!;
+  g.lineCap = 'round';
+  g.lineJoin = 'round';
+  const bone = '#f6ecd6';
+  const ink = '#1a1a1a';
+  const spineY = 128;
+  // Draw every shape twice: a thick dark outline, then the bone color on top.
+  const pass = (outline: boolean) => {
+    const wd = (n: number) => (outline ? n + 10 : n);
+    g.strokeStyle = outline ? ink : bone;
+    g.fillStyle = outline ? ink : bone;
+    // Tail fan.
+    g.lineWidth = wd(12);
+    for (const a of [-0.55, -0.25, 0.25, 0.55]) {
+      g.beginPath();
+      g.moveTo(110, spineY);
+      g.lineTo(110 - Math.cos(a) * 80, spineY + Math.sin(a) * 120);
+      g.stroke();
+    }
+    // Spine.
+    g.lineWidth = wd(14);
+    g.beginPath();
+    g.moveTo(105, spineY);
+    g.lineTo(350, spineY);
+    g.stroke();
+    // Ribs: curved, longer in the middle.
+    g.lineWidth = wd(10);
+    for (let i = 0; i < 6; i++) {
+      const x = 160 + i * 34;
+      const len = 40 + Math.sin(((i + 0.5) / 6) * Math.PI) * 45;
+      for (const s of [-1, 1]) {
+        g.beginPath();
+        g.moveTo(x, spineY);
+        g.quadraticCurveTo(x + 18, spineY + s * len * 0.6, x + 4, spineY + s * len);
+        g.stroke();
+      }
+    }
+    // Skull.
+    g.beginPath();
+    g.moveTo(340, spineY - 62);
+    g.quadraticCurveTo(470, spineY - 80, 490, spineY - 6);
+    g.lineTo(440, spineY + 6);
+    g.lineTo(486, spineY + 22);
+    g.quadraticCurveTo(450, spineY + 80, 340, spineY + 60);
+    g.closePath();
+    if (outline) { g.lineWidth = 12; g.stroke(); }
+    g.fill();
+  };
+  pass(true);
+  pass(false);
+  // Eye socket, nose, and teeth.
+  g.fillStyle = ink;
+  g.beginPath();
+  g.arc(420, spineY - 28, 20, 0, Math.PI * 2);
+  g.fill();
+  g.beginPath();
+  g.ellipse(462, spineY - 30, 5, 8, 0.3, 0, Math.PI * 2);
+  g.fill();
+  g.strokeStyle = ink;
+  g.lineWidth = 4;
+  g.beginPath();
+  g.moveTo(440, spineY + 6);
+  for (let i = 0; i < 4; i++) g.lineTo(450 + i * 10, spineY + (i % 2 ? 6 : 16));
+  g.stroke();
+  // A crack in the skull, for character.
+  g.beginPath();
+  g.moveTo(375, spineY - 64);
+  g.lineTo(388, spineY - 44);
+  g.lineTo(380, spineY - 30);
+  g.stroke();
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = 4;
+  return tex;
 }

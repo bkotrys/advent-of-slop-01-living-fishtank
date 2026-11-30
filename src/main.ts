@@ -3,6 +3,7 @@ import './style.css';
 import { Tank, themes, type Fish } from './tank';
 import { roster } from './roster';
 import { openDrawBoard } from './draw';
+import { Leaderboard } from './board';
 
 const app = document.querySelector<HTMLElement>('#app');
 if (app === null) throw new Error('Missing #app in index.html');
@@ -19,6 +20,7 @@ app.innerHTML = `
     <button class="btn" data-a="theme">Water: <span class="theme-name"></span></button>
     <span class="count"></span>
   </nav>
+  <ol class="feed" aria-live="polite"></ol>
   <div class="card" hidden>
     <strong class="card-name"></strong>
     <button class="btn small" data-a="letgo">Let it go</button>
@@ -27,6 +29,8 @@ app.innerHTML = `
 
 const canvas = app.querySelector<HTMLCanvasElement>('canvas.tank')!;
 const tank = new Tank(canvas);
+// ?debug exposes the tank for tests.
+if (new URLSearchParams(location.search).has('debug')) (window as unknown as { tank: Tank }).tank = tank;
 const count = app.querySelector<HTMLElement>('.count')!;
 const card = app.querySelector<HTMLElement>('.card')!;
 const themeName = app.querySelector<HTMLElement>('.theme-name')!;
@@ -65,14 +69,53 @@ const updateCount = () => {
   const drawn = tank.fish.filter((f) => f.drawn).length;
   const fed = tank.eaten ? `, ${tank.eaten} pellets eaten` : '';
   const gone = tank.fishEaten ? `, ${tank.fishEaten} fish eaten` : '';
-  count.textContent = `${tank.fish.length} fish${drawn ? `, ${drawn} drawn by you` : ''}${fed}${gone}`;
+  const live = tank.fish.filter((f) => !f.dying).length;
+  count.textContent = `${live} fish${drawn ? `, ${drawn} drawn by you` : ''}${fed}${gone}`;
+  board.render();
 };
 tank.onEat = updateCount;
+
+const liveFish = (id: string) => tank.fish.find((f) => !f.dying && savedIds.get(f) === id) ?? null;
+const showCard = (f: Fish | null) => {
+  tank.selected = f;
+  card.hidden = !f;
+  if (f) card.querySelector('.card-name')!.textContent = f.name;
+};
+const board = new Leaderboard(app, {
+  thumb: (id) => id.startsWith('roster:')
+    ? roster.find((r) => r.id === id.slice(7))?.src ?? null
+    : loadSaved().find((s) => s.id === id)?.data ?? null,
+  isLive: (id) => liveFish(id) !== null,
+  pick: (id) => showCard(liveFish(id)),
+});
+
+// Kill feed: who ate whom, for a few seconds.
+const feed = app.querySelector<HTMLOListElement>('.feed')!;
+const verbs = ['whacked', 'took out', 'rubbed out', 'iced', 'clipped', 'made an offer to', 'swallowed', 'settled up with'];
+const announce = (by: Fish, prey: Fish) => {
+  const li = document.createElement('li');
+  const a = document.createElement('b');
+  a.textContent = by.name;
+  const v = document.createElement('span');
+  v.textContent = ` ${verbs[Math.floor(Math.random() * verbs.length)]} `;
+  const b = document.createElement('b');
+  b.textContent = prey.name;
+  li.append(a, v, b);
+  feed.prepend(li);
+  while (feed.children.length > 3) feed.lastElementChild!.remove();
+  setTimeout(() => li.classList.add('out'), 4500);
+  setTimeout(() => li.remove(), 5000);
+};
+
 // An eaten fish leaves the tank. Drawn fish stay saved and come back on reload.
-tank.onFishEaten = (f) => {
-  const id = savedIds.get(f);
+tank.onFishEaten = (prey, by) => {
+  const id = savedIds.get(prey);
   if (id?.startsWith('roster:')) inTank.delete(id.slice(7));
-  if (tank.selected === f) card.hidden = true;
+  // The tank drops a swallowed fish from the selection; hide its card too.
+  if (!tank.selected) card.hidden = true;
+  const byId = savedIds.get(by);
+  if (byId) board.record(byId, by.name);
+  announce(by, prey);
 };
 
 const inTank = new Set<string>();
@@ -142,9 +185,7 @@ canvas.addEventListener('click', (e) => {
   const f = tank.fishAt(x, y);
   // Food always drops. A click on a fish also picks it.
   tank.dropFood(x, y);
-  tank.selected = f && tank.selected !== f ? f : null;
-  card.hidden = !tank.selected;
-  if (tank.selected) card.querySelector('.card-name')!.textContent = tank.selected.name;
+  showCard(f && tank.selected !== f ? f : null);
 });
 card.querySelector('[data-a=letgo]')!.addEventListener('click', () => {
   if (tank.selected) forget(tank.selected);
