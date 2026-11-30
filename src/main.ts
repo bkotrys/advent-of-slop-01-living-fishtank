@@ -2,7 +2,6 @@ import '@fontsource/lilita-one';
 import './style.css';
 import { Tank, themes, type Fish } from './tank';
 import { roster } from './roster';
-import { openDrawBoard } from './draw';
 import { Leaderboard } from './board';
 
 const app = document.querySelector<HTMLElement>('#app');
@@ -15,8 +14,11 @@ app.innerHTML = `
     <p>Click the water to feed them. Fish twice as big eat the small ones.</p>
   </header>
   <nav class="bar">
-    <button class="btn draw" data-a="draw">Draw a fish</button>
-    <button class="btn" data-a="add">Add a mafia fish</button>
+    <button class="btn add" data-a="add" aria-label="Add a mafia fish">
+      <span class="add-faces" aria-hidden="true"></span>
+      <span class="add-text"><b>Add a mafia fish</b><small>Call in a new member</small></span>
+      <span class="add-plus" aria-hidden="true">+</span>
+    </button>
     <button class="btn" data-a="theme">Water: <span class="theme-name"></span></button>
     <span class="count"></span>
   </nav>
@@ -41,15 +43,6 @@ const applyTheme = () => {
 };
 applyTheme();
 
-// Drawn fish stay in this browser.
-interface Saved { id: string; name: string; data: string; }
-const savedKey = 'fishtank.drawn';
-const loadSaved = (): Saved[] => {
-  try { return JSON.parse(localStorage.getItem(savedKey) ?? '[]'); } catch { return []; }
-};
-const storeSaved = (list: Saved[]) => {
-  try { localStorage.setItem(savedKey, JSON.stringify(list)); } catch { /* storage full: the fish just does not persist */ }
-};
 const savedIds = new WeakMap<Fish, string>();
 
 const loadImage = (src: string) =>
@@ -61,11 +54,11 @@ const loadImage = (src: string) =>
   });
 
 const updateCount = () => {
-  const drawn = tank.fish.filter((f) => f.drawn).length;
   const fed = tank.eaten ? `, ${tank.eaten} pellets eaten` : '';
   const gone = tank.fishEaten ? `, ${tank.fishEaten} fish eaten` : '';
   const live = tank.fish.filter((f) => !f.dying).length;
-  count.textContent = `${live} fish${drawn ? `, ${drawn} drawn by you` : ''}${fed}${gone}`;
+  count.textContent = `${live} fish${fed}${gone}`;
+  refreshAdd(live);
   board.render();
 };
 tank.onEat = updateCount;
@@ -75,9 +68,7 @@ const liveFish = (id: string) => tank.fish.find((f) => !f.dying && savedIds.get(
 const showCard = (f: Fish | null) => { tank.selected = f; };
 const side = app.querySelector<HTMLElement>('.side')!;
 const board = new Leaderboard(side, {
-  thumb: (id) => id.startsWith('roster:')
-    ? roster.find((r) => r.id === id.slice(7))?.src ?? null
-    : loadSaved().find((s) => s.id === id)?.data ?? null,
+  thumb: (id) => roster.find((r) => `roster:${r.id}` === id)?.src ?? null,
   isLive: (id) => liveFish(id) !== null,
   pick: (id) => showCard(liveFish(id)),
   // The board and the skeletons on the sand reset together.
@@ -102,7 +93,7 @@ const announce = (by: Fish, prey: Fish) => {
   setTimeout(() => li.remove(), 5000);
 };
 
-// An eaten fish leaves the tank. Drawn fish stay saved and come back on reload.
+// An eaten fish leaves the tank.
 tank.onFishEaten = (prey, by) => {
   const id = savedIds.get(prey);
   if (id?.startsWith('roster:')) inTank.delete(id.slice(7));
@@ -112,35 +103,46 @@ tank.onFishEaten = (prey, by) => {
 };
 
 const inTank = new Set<string>();
+
+// The add button shows three fish waiting to come in, and begs when the tank runs low.
+const addBtn = app.querySelector<HTMLButtonElement>('.btn.add')!;
+const addFaces = addBtn.querySelector<HTMLElement>('.add-faces')!;
+const addHint = addBtn.querySelector<HTMLElement>('.add-text small')!;
+let facesShown = '';
+function refreshAdd(live: number): void {
+  const needy = live < 6;
+  addBtn.classList.toggle('needy', needy);
+  addHint.textContent = needy ? 'The tank needs fish' : 'Call in a new member';
+  const waiting = roster.filter((r) => !inTank.has(r.id));
+  // New faces after each add; otherwise keep them still.
+  if (facesShown && addFaces.childElementCount) return;
+  facesShown = 'shown';
+  const pickFrom = waiting.length >= 3 ? waiting : roster;
+  const faces = [...pickFrom].sort(() => Math.random() - 0.5).slice(0, 3);
+  addFaces.replaceChildren(...faces.map((r) => Object.assign(document.createElement('img'), { src: r.src, alt: '' })));
+}
 async function addRosterFish(fromTop: boolean, boss?: boolean): Promise<void> {
   const pool = roster.filter((r) => !inTank.has(r.id) && (boss === undefined || r.boss === boss));
   const pickFrom = pool.length ? pool : roster;
   const r = pickFrom[Math.floor(Math.random() * pickFrom.length)]!;
   inTank.add(r.id);
   const img = await loadImage(r.src);
-  const f = tank.add(img, img.naturalWidth, img.naturalHeight, r.name, false, fromTop, r.boss);
+  const f = tank.add(img, img.naturalWidth, img.naturalHeight, r.name, fromTop, r.boss);
   savedIds.set(f, `roster:${r.id}`);
   updateCount();
 }
 
-function addDrawn(c: HTMLImageElement | HTMLCanvasElement, name: string, fromTop: boolean, id: string): void {
-  const f = tank.add(c, c.width, c.height, name, true, fromTop);
-  savedIds.set(f, id);
-  updateCount();
-}
-
-// Start: a crew from Based Fish Mafia, a few Notorious bosses, and your own drawings.
+// Start: a crew from Based Fish Mafia and a few Notorious bosses.
 for (let i = 0; i < 9; i++) void addRosterFish(false, false);
 for (let i = 0; i < 3; i++) void addRosterFish(false, true);
-for (const s of loadSaved()) void loadImage(s.data).then((img) => addDrawn(img, s.name, false, s.id));
 
 const makeRoom = () => {
   if (tank.fish.length < MAX) return;
-  const old = tank.fish.find((f) => !f.drawn) ?? tank.fish[0];
+  const old = tank.fish[0];
   if (old) forget(old);
 };
 
-// Takes a fish out of the tank to make room. Drawn fish stay saved.
+// Takes a fish out of the tank to make room.
 const forget = (f: Fish) => {
   const id = savedIds.get(f);
   if (id?.startsWith('roster:')) inTank.delete(id.slice(7));
@@ -150,15 +152,7 @@ const forget = (f: Fish) => {
 
 app.querySelector('.bar')!.addEventListener('click', (e) => {
   const a = (e.target as HTMLElement).closest('button')?.dataset.a;
-  if (a === 'draw') {
-    openDrawBoard(({ canvas: c, name }) => {
-      makeRoom();
-      const id = `d${Date.now().toString(36)}`;
-      addDrawn(c, name, true, id);
-      storeSaved([...loadSaved(), { id, name, data: c.toDataURL('image/png') }]);
-    });
-  }
-  if (a === 'add') { makeRoom(); void addRosterFish(true); }
+  if (a === 'add') { makeRoom(); facesShown = ''; void addRosterFish(true); }
   if (a === 'theme') { themeIndex = (themeIndex + 1) % themes.length; applyTheme(); }
 });
 

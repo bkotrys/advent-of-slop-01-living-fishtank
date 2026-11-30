@@ -29,7 +29,6 @@ export const themes: Theme[] = [
 
 export interface Fish {
   name: string;
-  drawn: boolean;
   x: number; y: number; z: number;
   vx: number; vy: number; vz: number;
   tx: number; ty: number; tz: number;
@@ -571,7 +570,7 @@ export class Tank {
     }
   }
 
-  add(img: HTMLImageElement | HTMLCanvasElement, w: number, h: number, name: string, drawn: boolean, fromTop = false, boss = false): Fish {
+  add(img: HTMLImageElement | HTMLCanvasElement, w: number, h: number, name: string, fromTop = false, boss = false): Fish {
     const tex = img instanceof HTMLCanvasElement ? new THREE.CanvasTexture(img) : new THREE.Texture(img);
     tex.needsUpdate = true;
     tex.anisotropy = 4;
@@ -601,7 +600,7 @@ export class Tank {
     this.scene.add(shadow);
     const base = this.unit * rand(0.75, 1.15) * (boss ? 1.15 : 1);
     const f: Fish = {
-      name, drawn,
+      name,
       x: rand(-this.halfW(0) * 0.7, this.halfW(0) * 0.7),
       y: fromTop ? this.h / 2 + base : rand(this.floor + base, this.top - base * 0.5),
       z: rand(FAR_Z, NEAR_Z),
@@ -1141,7 +1140,7 @@ export class Tank {
     g.beginPath();
     g.roundRect(x - tw / 2 + 3, y - 14, tw, 34, 12);
     g.fill();
-    g.fillStyle = f.drawn ? '#ffe066' : '#fff';
+    g.fillStyle = '#fff';
     g.strokeStyle = '#111';
     g.lineWidth = 3;
     g.beginPath();
