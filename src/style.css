@@ -171,3 +171,17 @@ body { font-family: var(--font); color: var(--ink); }
   .feed li { font-size: 13px; white-space: normal; text-align: center; }
 }
 .board-reset[hidden], .board-empty[hidden] { display: none; }
+
+/* Right column: leaderboard, then the kill feed under it. */
+.side {
+  position: absolute; top: 40px; right: 12px; width: 300px;
+  display: flex; flex-direction: column; align-items: stretch; gap: 10px; pointer-events: none;
+}
+.side > .board { position: static; width: auto; pointer-events: auto; }
+.side > .feed { position: static; transform: none; justify-items: end; max-width: none; }
+.side > .feed li { font-size: 14px; white-space: normal; text-align: right; max-width: 100%; }
+@media (max-width: 640px) {
+  .side { top: auto; bottom: 120px; right: 8px; width: min(300px, calc(100vw - 16px)); flex-direction: column-reverse; align-items: flex-end; }
+  .side > .board:not(.open) { width: auto; }
+  .side > .feed li { font-size: 13px; }
+}

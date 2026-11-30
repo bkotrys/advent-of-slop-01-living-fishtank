@@ -20,7 +20,7 @@ app.innerHTML = `
     <button class="btn" data-a="theme">Water: <span class="theme-name"></span></button>
     <span class="count"></span>
   </nav>
-  <ol class="feed" aria-live="polite"></ol>
+  <div class="side"><ol class="feed" aria-live="polite"></ol></div>
   <div class="card" hidden>
     <strong class="card-name"></strong>
     <button class="btn small" data-a="letgo">Let it go</button>
@@ -81,7 +81,8 @@ const showCard = (f: Fish | null) => {
   card.hidden = !f;
   if (f) card.querySelector('.card-name')!.textContent = f.name;
 };
-const board = new Leaderboard(app, {
+const side = app.querySelector<HTMLElement>('.side')!;
+const board = new Leaderboard(side, {
   thumb: (id) => id.startsWith('roster:')
     ? roster.find((r) => r.id === id.slice(7))?.src ?? null
     : loadSaved().find((s) => s.id === id)?.data ?? null,

@@ -38,7 +38,7 @@ export class Leaderboard {
         <p class="board-empty">No fish eaten yet. Feed one fish until it is twice as big as another, and it starts to hunt.</p>
         <button class="board-reset" type="button">Reset board</button>
       </div>`;
-    root.append(this.el);
+    root.prepend(this.el);
     this.list = this.el.querySelector('.board-list')!;
     this.head = this.el.querySelector('.board-head')!;
     this.badge = this.el.querySelector('.board-badge')!;
