@@ -41,9 +41,11 @@ export interface Fish {
   wait: number;
   born: number;
   full: number;
+  chomp: number;
 }
 
-interface Food { x: number; y: number; vy: number; }
+interface Food { x: number; y: number; vy: number; rest: number; }
+interface Pop { x: number; y: number; age: number; }
 interface Bubble { x: number; y: number; r: number; v: number; wob: number; }
 interface Coral { x: number; h: number; kind: number; color: number; sway: number; }
 
@@ -55,6 +57,9 @@ export class Tank {
   private bg = document.createElement('canvas');
   fish: Fish[] = [];
   private food: Food[] = [];
+  private pops: Pop[] = [];
+  eaten = 0;
+  onEat: (() => void) | null = null;
   private bubbles: Bubble[] = [];
   private corals: Coral[] = [];
   private theme: Theme = themes[0]!;
@@ -132,7 +137,7 @@ export class Tank {
       speed: rand(40, 85) * (0.8 + depth * 0.4),
       phase: rand(0, Math.PI * 2),
       face: Math.random() < 0.5 ? 1 : -1,
-      turn: 1, wait: 0, born: this.t, full: 0,
+      turn: 1, wait: 0, born: this.t, full: 0, chomp: 0,
     };
     f.turn = f.face;
     this.pickTarget(f);
@@ -148,7 +153,7 @@ export class Tank {
   }
 
   dropFood(x: number, y: number): void {
-    for (let i = 0; i < 5; i++) this.food.push({ x: x + rand(-14, 14), y: y + rand(-8, 8), vy: rand(18, 34) });
+    for (let i = 0; i < 6; i++) this.food.push({ x: x + rand(-18, 18), y: y + rand(-10, 10), vy: rand(12, 22), rest: 6 });
   }
 
   fishAt(x: number, y: number): Fish | null {
@@ -171,8 +176,9 @@ export class Tank {
     for (const f of this.fish) {
       // Go for the nearest food when hungry, wander when not.
       let goal: Food | null = null;
+      f.chomp = Math.max(0, f.chomp - dt);
       if (f.full <= 0) {
-        let best = 260 * 260;
+        let best = Infinity;
         for (const p of this.food) {
           const d = (p.x - f.x) ** 2 + (p.y - f.y) ** 2;
           if (d < best) { best = d; goal = p; }
@@ -180,9 +186,12 @@ export class Tank {
       } else f.full -= dt;
       let tx = f.tx, ty = f.ty, speed = f.speed;
       if (goal) {
+        // Aim the mouth a little below the pellet, where it will be.
+        const lead = goal.rest < 6 ? 0 : goal.vy * 0.3;
         tx = goal.x - f.face * f.size * 0.3;
-        ty = goal.y;
-        speed *= 2.2;
+        ty = Math.min(goal.y + lead, this.floor + 8);
+        speed = Math.max(speed * 2.4, 140);
+        if (Math.abs(goal.x - f.x) > f.size * 0.15) f.face = Math.sign(goal.x - f.x);
       }
       const dx = tx - f.x, dy = ty - f.y;
       const dist = Math.hypot(dx, dy);
@@ -190,29 +199,41 @@ export class Tank {
         f.wait -= dt;
         if (f.wait <= 0) { this.pickTarget(f); f.wait = rand(0.2, 2.5); }
       }
-      const want = dist > 1 ? speed * Math.min(1, dist / 60) : 0;
+      const want = dist > 1 ? speed * Math.min(1, dist / (goal ? 25 : 60)) : 0;
       const ax = (dx / (dist || 1)) * want - f.vx;
-      const ay = (dy / (dist || 1)) * want * 0.6 - f.vy;
-      f.vx += ax * Math.min(1, dt * 1.6);
-      f.vy += ay * Math.min(1, dt * 1.6);
+      const ay = (dy / (dist || 1)) * want * (goal ? 1 : 0.6) - f.vy;
+      const steer = Math.min(1, dt * (goal ? 4 : 1.6));
+      f.vx += ax * steer;
+      f.vy += ay * steer;
       f.x += f.vx * dt;
       f.y += f.vy * dt;
-      if (Math.abs(f.vx) > 8) f.face = Math.sign(f.vx);
+      if (!goal && Math.abs(f.vx) > 8) f.face = Math.sign(f.vx);
       f.turn += (f.face - f.turn) * Math.min(1, dt * 7);
-      if (goal) {
-        const mouthX = f.x + f.face * f.size * 0.35;
-        if (Math.hypot(goal.x - mouthX, goal.y - f.y) < f.size * 0.3) {
-          this.food = this.food.filter((p) => p !== goal);
-          f.full = rand(1.5, 4);
-          this.burp(mouthX, f.y);
+      if (f.full <= 0) {
+        // Any pellet near the head counts, not only the one it chased.
+        const headX = f.x + f.face * f.size * 0.25;
+        const bite = this.food.find((p) => Math.hypot(p.x - headX, p.y - f.y) < f.size * 0.42);
+        if (bite) {
+          this.food = this.food.filter((p) => p !== bite);
+          f.full = rand(0.3, 0.9);
+          f.chomp = 0.3;
+          this.eaten++;
+          this.onEat?.();
+          this.pops.push({ x: bite.x, y: bite.y - f.size * 0.25, age: 0 });
+          this.burp(headX + f.face * f.size * 0.2, f.y);
         }
       }
     }
+    // Food sinks, then lies on the sand for a while.
     for (const p of this.food) {
-      p.y += p.vy * dt;
-      p.x += Math.sin(this.t * 2 + p.vy) * 6 * dt;
+      if (p.y < this.floor + 18) {
+        p.y += p.vy * dt;
+        p.x += Math.sin(this.t * 2 + p.vy) * 6 * dt;
+      } else p.rest -= dt;
     }
-    this.food = this.food.filter((p) => p.y < this.floor + 20);
+    this.food = this.food.filter((p) => p.rest > 0);
+    for (const q of this.pops) q.age += dt;
+    this.pops = this.pops.filter((q) => q.age < 0.8);
     if (Math.random() < dt * 6) {
       const bx = this.bubblers[Math.floor(Math.random() * this.bubblers.length)]!;
       this.bubbles.push({ x: bx + rand(-6, 6), y: this.floor + 10, r: rand(2, 7), v: rand(50, 110), wob: rand(0, 6) });
@@ -311,11 +332,27 @@ export class Tank {
     g.strokeStyle = '#3d1b06';
     g.lineWidth = 1.5;
     for (const p of this.food) {
+      g.globalAlpha = Math.min(1, p.rest);
       g.beginPath();
-      g.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+      g.arc(p.x, p.y, 4.5, 0, Math.PI * 2);
       g.fill();
       g.stroke();
     }
+    g.globalAlpha = 1;
+
+    // "nom" pops where a pellet was eaten.
+    g.font = '24px "Lilita One", system-ui, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.lineWidth = 4;
+    g.strokeStyle = '#111';
+    for (const q of this.pops) {
+      g.globalAlpha = 1 - q.age / 0.8;
+      g.fillStyle = '#ffe066';
+      g.strokeText('nom', q.x, q.y - q.age * 30);
+      g.fillText('nom', q.x, q.y - q.age * 30);
+    }
+    g.globalAlpha = 1;
 
     // Bubbles.
     g.lineWidth = 2;
@@ -352,7 +389,7 @@ export class Tank {
     const fh = f.size;
     const fw = (fh * f.w) / f.h;
     const age = this.t - f.born;
-    const pop = age < 0.5 ? 0.6 + 0.4 * easeOutBack(age / 0.5) : 1;
+    const pop = (age < 0.5 ? 0.6 + 0.4 * easeOutBack(age / 0.5) : 1) * (1 + 0.12 * Math.sin((f.chomp / 0.3) * Math.PI));
     const speedNorm = Math.min(1.6, Math.hypot(f.vx, f.vy) / 60);
     const bob = Math.sin(this.t * 1.6 + f.phase) * 4;
     const tilt = Math.max(-0.35, Math.min(0.35, f.vy / 160));

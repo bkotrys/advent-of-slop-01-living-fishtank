@@ -63,8 +63,10 @@ const loadImage = (src: string) =>
 
 const updateCount = () => {
   const drawn = tank.fish.filter((f) => f.drawn).length;
-  count.textContent = `${tank.fish.length} fish${drawn ? `, ${drawn} drawn by you` : ''}`;
+  const fed = tank.eaten ? `, ${tank.eaten} pellets eaten` : '';
+  count.textContent = `${tank.fish.length} fish${drawn ? `, ${drawn} drawn by you` : ''}${fed}`;
 };
+tank.onEat = updateCount;
 
 const inTank = new Set<string>();
 async function addRosterFish(fromTop: boolean, boss?: boolean): Promise<void> {
