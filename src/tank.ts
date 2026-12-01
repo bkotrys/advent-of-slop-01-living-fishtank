@@ -40,6 +40,7 @@ export interface Fish {
   phase: number;
   face: number;
   faceTimer: number;
+  crowd: number; // seconds spent pressed in a crowd
   yaw: number;
   wait: number;
   born: number;
@@ -78,6 +79,7 @@ const FAR_Z = -460;
 const MAX_SIZE = 2.3; // biggest fish, in units of a normal fish height
 const PELLET = 0.18;
 const BONES_KEY = 'fishtank.bones';
+const PUSH = 1200; // px/s² between two fish on the same spot
 const SWALLOW = 0.35; // seconds a swallowed fish takes to vanish
 // Said over a fish that just got eaten.
 const KILL_LINES = [
@@ -608,7 +610,7 @@ export class Tank {
       base, size: base, mass: 1, aspect: w / h,
       speed: rand(55, 90),
       phase: mat.uniforms.phase!.value as number,
-      face: Math.random() < 0.5 ? 1 : -1, faceTimer: 0,
+      face: Math.random() < 0.5 ? 1 : -1, faceTimer: 0, crowd: 0,
       yaw: 0, wait: 0, born: this.t, full: 0, chomp: 0, fleeing: false,
       goal: null, prey: null, huntTime: 0, kills: 0, streak: 0, lastKill: -99, level: 0, dying: null,
       group, mesh, mat, tex, shadow,
@@ -733,9 +735,12 @@ export class Tank {
           f.huntTime = 0;
         }
         const dOf = (x: number, y: number, z: number) => Math.hypot(x - f.x, y - f.y, z - f.z);
-        let cur = f.goal ? dOf(f.goal.x, f.goal.y, f.goal.z) : f.prey ? dOf(f.prey.x, f.prey.y, f.prey.z) * 0.9 : Infinity;
+        // A pellet that other fish already chase counts as farther, so the crowd spreads out.
+        const claims = (p: Food) => live.reduce((n, g) => n + (g !== f && g.goal === p ? 1 : 0), 0);
+        const foodD = (p: Food) => dOf(p.x, p.y, p.z) * (1 + 0.8 * claims(p));
+        let cur = f.goal ? foodD(f.goal) : f.prey ? dOf(f.prey.x, f.prey.y, f.prey.z) * 0.9 : Infinity;
         if (f.full <= 0) for (const p of this.food) {
-          const d = dOf(p.x, p.y, p.z);
+          const d = foodD(p);
           if (d < cur * 0.6) { cur = d; f.goal = p; f.prey = null; f.huntTime = 0; }
         }
         if (f.full <= 0) {
@@ -784,23 +789,39 @@ export class Tank {
       }
       const urgent = chasing || f.fleeing;
       const v = speed * (chasing ? Math.max(0.35, Math.min(1, dist / 40)) : Math.min(1, dist / 60));
+
       const steer = Math.min(1, dt * (urgent ? 4 : 1.6));
       f.vx += ((dx / (dist || 1)) * v - f.vx) * steer;
       f.vy += ((dy / (dist || 1)) * v * (urgent ? 1 : 0.6) - f.vy) * steer;
       f.vz += ((dz / (dist || 1)) * v * 0.7 - f.vz) * steer;
 
-      // Keep a little room from other fish, except the one being eaten.
+      // Keep room from other fish (not the one being eaten). Fish are wide, so the room is
+      // an ellipsoid. The push is an acceleration, so steering does not cancel it.
+      let pressed = 0;
       for (const g of live) {
         if (g === f || g === f.prey || f === g.prey) continue;
-        const sx = f.x - g.x, sy = f.y - g.y, sz = (f.z - g.z) * 0.7;
-        const d = Math.hypot(sx, sy, sz);
-        const room = (f.size + g.size) * 0.32;
-        if (d < room && d > 0.01) {
-          const push = ((room - d) / room) * 260 * dt;
-          f.vx += (sx / d) * push;
-          f.vy += (sy / d) * push * 0.7;
-          f.vz += (sz / d) * push;
-        }
+        const rx = (f.size * f.aspect + g.size * g.aspect) * 0.36, ry = (f.size + g.size) * 0.36, rz = 70;
+        let qx = (f.x - g.x) / rx, qy = (f.y - g.y) / ry;
+        const qz = (f.z - g.z) / rz;
+        const q = Math.hypot(qx, qy, qz);
+        if (q >= 1) continue;
+        if (q < 0.7) pressed++;
+        // Break ties when two fish sit on the same spot.
+        if (q < 0.05) { qy = f.phase > g.phase ? 0.05 : -0.05; qx = 0; }
+        const l = Math.hypot(qx, qy, qz) || 1;
+        const push = (1 - q) * PUSH * dt;
+        f.vx += (qx / l) * push;
+        f.vy += (qy / l) * push;
+        f.vz += (qz / l) * push;
+      }
+
+      // A fish stuck in a crowd gives up: food chasers rest, idle fish pick another spot.
+      f.crowd = pressed > 0 && !f.prey && !f.fleeing ? f.crowd + dt : Math.max(0, f.crowd - dt * 2);
+      if (f.crowd > (chasing ? 1.6 : 0.8)) {
+        f.crowd = 0;
+        if (chasing) { f.goal = null; f.full = rand(1, 2.2); }
+        this.pickTarget(f);
+        f.wait = rand(0.5, 1.5);
       }
 
       f.x += f.vx * dt; f.y += f.vy * dt; f.z += f.vz * dt;
@@ -814,7 +835,7 @@ export class Tank {
       // Turn only when the new direction holds for a moment.
       let want = f.face;
       if (chasing && Math.abs(gx - f.x) > f.size * f.aspect * 0.35) want = Math.sign(gx - f.x);
-      else if (!chasing && Math.abs(f.vx) > 25) want = Math.sign(f.vx);
+      else if (!chasing && Math.abs(f.vx) > 25 && Math.sign(f.vx) === Math.sign(dx || f.vx)) want = Math.sign(f.vx);
       if (want !== f.face) {
         f.faceTimer += dt;
         if (f.faceTimer > (chasing ? 0.12 : 0.3)) { f.face = want; f.faceTimer = 0; }
